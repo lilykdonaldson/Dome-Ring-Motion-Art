@@ -84,13 +84,22 @@ function analyzeAlpha(source: ImageBitmap): AlphaBounds {
   };
 }
 
-function radiusFromMask(source: ImageBitmap) {
+type FrameMetrics = {
+  coverage: number;
+  centerX: number;
+  centerY: number;
+  radiusX: number;
+  radiusY: number;
+};
+
+function frameMetricsFromMask(source: ImageBitmap): FrameMetrics {
   const bounds = analyzeAlpha(source);
-  const widthRatio = bounds.right - bounds.left;
-  const heightRatio = bounds.bottom - bounds.top;
   return {
     coverage: bounds.coverage,
-    radius: ((widthRatio + heightRatio) / 4) * OUTPUT_SIZE,
+    centerX: (bounds.left + bounds.right) / 2,
+    centerY: (bounds.top + bounds.bottom) / 2,
+    radiusX: (bounds.right - bounds.left) / 2,
+    radiusY: (bounds.bottom - bounds.top) / 2,
   };
 }
 
@@ -104,25 +113,44 @@ function makeCircleMask(radius: number) {
   return canvas;
 }
 
-function drawNormalizedArtwork(context: CanvasRenderingContext2D, source: ImageBitmap) {
+function artworkTransform(
+  source: ImageBitmap,
+  innerFrame: FrameMetrics,
+  middleFrame: FrameMetrics,
+) {
   const bounds = analyzeAlpha(source);
-  const sourceX = bounds.left * source.width;
-  const sourceY = bounds.top * source.height;
-  const sourceWidth = Math.max(1, (bounds.right - bounds.left) * source.width);
-  const sourceHeight = Math.max(1, (bounds.bottom - bounds.top) * source.height);
+  const centerRatioX = (innerFrame.centerX + middleFrame.centerX) / 2;
+  const centerRatioY = (innerFrame.centerY + middleFrame.centerY) / 2;
+  const centerX = centerRatioX * source.width;
+  const centerY = centerRatioY * source.height;
+  const half = OUTPUT_SIZE / 2;
+  const visibleLeft = bounds.left * source.width;
+  const visibleRight = bounds.right * source.width;
+  const visibleTop = bounds.top * source.height;
+  const visibleBottom = bounds.bottom * source.height;
+  const scale = Math.max(
+    half / Math.max(1, centerX - visibleLeft),
+    half / Math.max(1, visibleRight - centerX),
+    half / Math.max(1, centerY - visibleTop),
+    half / Math.max(1, visibleBottom - centerY),
+  );
+
+  return { centerX, centerY, scale };
+}
+
+function drawArtworkAroundFrames(
+  context: CanvasRenderingContext2D,
+  source: ImageBitmap,
+  transform: ReturnType<typeof artworkTransform>,
+) {
   context.imageSmoothingEnabled = true;
   context.imageSmoothingQuality = "high";
-  context.drawImage(
-    source,
-    sourceX,
-    sourceY,
-    sourceWidth,
-    sourceHeight,
-    0,
-    0,
-    OUTPUT_SIZE,
-    OUTPUT_SIZE,
-  );
+  context.save();
+  context.translate(OUTPUT_SIZE / 2, OUTPUT_SIZE / 2);
+  context.scale(transform.scale, transform.scale);
+  context.translate(-transform.centerX, -transform.centerY);
+  context.drawImage(source, 0, 0);
+  context.restore();
 }
 
 function maskArtwork(artwork: HTMLCanvasElement, include: HTMLCanvasElement, exclude?: HTMLCanvasElement) {
@@ -147,24 +175,29 @@ async function prepareLayers(uploads: Uploads) {
     imageFromFile(uploads.artwork.file),
   ]);
 
-  let innerMetrics = radiusFromMask(innerImage);
-  let middleMetrics = radiusFromMask(middleImage);
+  let innerMetrics = frameMetricsFromMask(innerImage);
+  let middleMetrics = frameMetricsFromMask(middleImage);
   if (innerMetrics.coverage < 0.01 || middleMetrics.coverage < 0.01) {
     innerImage.close(); middleImage.close(); artworkImage.close();
     throw new Error("The frame PNGs need opaque shapes on a transparent background.");
   }
 
-  let note = "The frame shapes were rebuilt as centered, perfect circles so the rings stay aligned.";
-  if (innerMetrics.radius > middleMetrics.radius) {
+  let note = "The artwork was centered and scaled around your frame positions so every ring meets cleanly.";
+  if (innerMetrics.radiusX + innerMetrics.radiusY > middleMetrics.radiusX + middleMetrics.radiusY) {
     [innerMetrics, middleMetrics] = [middleMetrics, innerMetrics];
-    note = "The smaller frame was used for the inner circle, and both frames were perfectly centered.";
+    note = "The smaller frame was used for the inner circle, then the artwork was centered around both frames.";
   }
 
-  let innerRadius = innerMetrics.radius;
-  let middleRadius = middleMetrics.radius;
+  const transform = artworkTransform(artworkImage, innerMetrics, middleMetrics);
+  let innerRadius = (
+    innerMetrics.radiusX * artworkImage.width + innerMetrics.radiusY * artworkImage.height
+  ) / 2 * transform.scale;
+  let middleRadius = (
+    middleMetrics.radiusX * artworkImage.width + middleMetrics.radiusY * artworkImage.height
+  ) / 2 * transform.scale;
   if (Math.abs(middleRadius - innerRadius) < OUTPUT_SIZE * 0.015) {
     innerRadius = middleRadius * 0.43;
-    note = "The two frames look alike, so a smaller inner circle was estimated. Every boundary was perfectly centered.";
+    note = "The two frames look alike, so a smaller inner circle was estimated before centering the artwork.";
   }
 
   middleRadius = Math.min(OUTPUT_SIZE / 2 - 8, Math.max(OUTPUT_SIZE * 0.18, middleRadius));
@@ -180,7 +213,7 @@ async function prepareLayers(uploads: Uploads) {
   const artworkContext = artwork.getContext("2d")!;
   artworkContext.fillStyle = "#000";
   artworkContext.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
-  drawNormalizedArtwork(artworkContext, artworkImage);
+  drawArtworkAroundFrames(artworkContext, artworkImage, transform);
 
   const layers = {
     outer: maskArtwork(artwork, outerMask, outerCutout),
@@ -408,7 +441,7 @@ export default function Home() {
             <span>3 minutes</span>
             <span>2048 × 2048 MP4</span>
             <span>Gentle 90-second turns</span>
-            <span>Perfectly centered rings</span>
+            <span>Artwork centered to frames</span>
           </div>
         </div>
 
@@ -432,7 +465,7 @@ export default function Home() {
             <p className="eyebrow">Three files, one video</p>
             <h2 id="upload-heading">Add your layers</h2>
           </div>
-          <p>Frame sizes become perfect centered circles, and the artwork stretches to fill them without gaps.</p>
+          <p>Frame PNGs set the cut positions. The artwork is centered and scaled around them so neighboring rings meet without gaps.</p>
         </div>
 
         <div className="upload-grid">
