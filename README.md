@@ -8,10 +8,12 @@ A simple, front-end-only classroom tool for turning one piece of artwork into a 
 - reads transparency from the two PNG masks to separate the artwork
 - rotates the outer ring and inner circle clockwise
 - rotates the middle ring counter-clockwise
+- rebuilds uploaded frame shapes as perfect concentric circles
+- centers and stretches the artwork to fill the dome without seams
 - creates and downloads a three-minute, 2048 × 2048 MP4
 - processes every file locally in the browser
 
-The finished motion uses two turns over three minutes—one full turn every 90 seconds. If the two masks appear to be the same size, the tool estimates a smaller inner circle and tells the user.
+The finished motion uses two turns over three minutes—one full turn every 90 seconds. The app measures the uploaded masks, rebuilds them as mathematically centered circles, and adds a tiny overlap between layers so rotation cannot expose gaps. If the two masks appear to be the same size, it estimates a smaller inner circle and tells the user.
 
 ## Run locally
 

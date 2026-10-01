@@ -8,6 +8,8 @@ const OUTPUT_SIZE = 2048;
 const VIDEO_SECONDS = 180;
 const VIDEO_FPS = 24;
 const TOTAL_TURNS = 2;
+const ALPHA_SAMPLE_SIZE = 512;
+const SEAM_OVERLAP = 4;
 
 type UploadKey = "inner" | "middle" | "artwork";
 type UploadValue = { file: File; url: string } | null;
@@ -27,43 +29,100 @@ function makeCanvas(size = OUTPUT_SIZE) {
   return canvas;
 }
 
-function drawContained(context: CanvasRenderingContext2D, source: ImageBitmap | HTMLCanvasElement, width: number, height: number) {
-  const sourceWidth = source.width;
-  const sourceHeight = source.height;
-  const scale = Math.min(width / sourceWidth, height / sourceHeight);
-  const drawWidth = sourceWidth * scale;
-  const drawHeight = sourceHeight * scale;
-  context.drawImage(source, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
-}
-
 async function imageFromFile(file: File) {
   return createImageBitmap(file);
 }
 
-function maskCoverage(mask: ImageBitmap | HTMLCanvasElement) {
-  const sample = makeCanvas(128);
+type AlphaBounds = {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  coverage: number;
+};
+
+function analyzeAlpha(source: ImageBitmap): AlphaBounds {
+  const sample = makeCanvas(ALPHA_SAMPLE_SIZE);
   const context = sample.getContext("2d", { willReadFrequently: true })!;
-  drawContained(context, mask, 128, 128);
-  const pixels = context.getImageData(0, 0, 128, 128).data;
-  let alpha = 0;
-  for (let index = 3; index < pixels.length; index += 4) alpha += pixels[index];
-  return alpha / (255 * 128 * 128);
+  context.drawImage(source, 0, 0, ALPHA_SAMPLE_SIZE, ALPHA_SAMPLE_SIZE);
+  const pixels = context.getImageData(0, 0, ALPHA_SAMPLE_SIZE, ALPHA_SAMPLE_SIZE).data;
+  const rows = new Uint16Array(ALPHA_SAMPLE_SIZE);
+  const columns = new Uint16Array(ALPHA_SAMPLE_SIZE);
+  let visiblePixels = 0;
+
+  for (let y = 0; y < ALPHA_SAMPLE_SIZE; y += 1) {
+    for (let x = 0; x < ALPHA_SAMPLE_SIZE; x += 1) {
+      if (pixels[(y * ALPHA_SAMPLE_SIZE + x) * 4 + 3] > 16) {
+        rows[y] += 1;
+        columns[x] += 1;
+        visiblePixels += 1;
+      }
+    }
+  }
+
+  const minimumRun = 2;
+  let left = 0;
+  let right = ALPHA_SAMPLE_SIZE - 1;
+  let top = 0;
+  let bottom = ALPHA_SAMPLE_SIZE - 1;
+  while (left < ALPHA_SAMPLE_SIZE && columns[left] < minimumRun) left += 1;
+  while (right >= 0 && columns[right] < minimumRun) right -= 1;
+  while (top < ALPHA_SAMPLE_SIZE && rows[top] < minimumRun) top += 1;
+  while (bottom >= 0 && rows[bottom] < minimumRun) bottom -= 1;
+
+  if (left > right || top > bottom) {
+    return { left: 0, top: 0, right: 0, bottom: 0, coverage: 0 };
+  }
+
+  const padding = 1 / ALPHA_SAMPLE_SIZE;
+  return {
+    left: Math.max(0, left / ALPHA_SAMPLE_SIZE - padding),
+    top: Math.max(0, top / ALPHA_SAMPLE_SIZE - padding),
+    right: Math.min(1, (right + 1) / ALPHA_SAMPLE_SIZE + padding),
+    bottom: Math.min(1, (bottom + 1) / ALPHA_SAMPLE_SIZE + padding),
+    coverage: visiblePixels / (ALPHA_SAMPLE_SIZE * ALPHA_SAMPLE_SIZE),
+  };
 }
 
-function copyMask(source: ImageBitmap | HTMLCanvasElement, scale = 1) {
+function radiusFromMask(source: ImageBitmap) {
+  const bounds = analyzeAlpha(source);
+  const widthRatio = bounds.right - bounds.left;
+  const heightRatio = bounds.bottom - bounds.top;
+  return {
+    coverage: bounds.coverage,
+    radius: ((widthRatio + heightRatio) / 4) * OUTPUT_SIZE,
+  };
+}
+
+function makeCircleMask(radius: number) {
   const canvas = makeCanvas();
   const context = canvas.getContext("2d")!;
-  if (scale === 1) {
-    drawContained(context, source, OUTPUT_SIZE, OUTPUT_SIZE);
-  } else {
-    context.save();
-    context.translate(OUTPUT_SIZE / 2, OUTPUT_SIZE / 2);
-    context.scale(scale, scale);
-    context.translate(-OUTPUT_SIZE / 2, -OUTPUT_SIZE / 2);
-    drawContained(context, source, OUTPUT_SIZE, OUTPUT_SIZE);
-    context.restore();
-  }
+  context.fillStyle = "#fff";
+  context.beginPath();
+  context.arc(OUTPUT_SIZE / 2, OUTPUT_SIZE / 2, Math.max(1, radius), 0, Math.PI * 2);
+  context.fill();
   return canvas;
+}
+
+function drawNormalizedArtwork(context: CanvasRenderingContext2D, source: ImageBitmap) {
+  const bounds = analyzeAlpha(source);
+  const sourceX = bounds.left * source.width;
+  const sourceY = bounds.top * source.height;
+  const sourceWidth = Math.max(1, (bounds.right - bounds.left) * source.width);
+  const sourceHeight = Math.max(1, (bounds.bottom - bounds.top) * source.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(
+    source,
+    sourceX,
+    sourceY,
+    sourceWidth,
+    sourceHeight,
+    0,
+    0,
+    OUTPUT_SIZE,
+    OUTPUT_SIZE,
+  );
 }
 
 function maskArtwork(artwork: HTMLCanvasElement, include: HTMLCanvasElement, exclude?: HTMLCanvasElement) {
@@ -88,47 +147,44 @@ async function prepareLayers(uploads: Uploads) {
     imageFromFile(uploads.artwork.file),
   ]);
 
-  let innerCoverage = maskCoverage(innerImage);
-  let middleCoverage = maskCoverage(middleImage);
-  if (innerCoverage < 0.01 || middleCoverage < 0.01) {
+  let innerMetrics = radiusFromMask(innerImage);
+  let middleMetrics = radiusFromMask(middleImage);
+  if (innerMetrics.coverage < 0.01 || middleMetrics.coverage < 0.01) {
     innerImage.close(); middleImage.close(); artworkImage.close();
     throw new Error("The frame PNGs need opaque shapes on a transparent background.");
   }
 
-  let innerSource: ImageBitmap | HTMLCanvasElement = innerImage;
-  let middleSource: ImageBitmap | HTMLCanvasElement = middleImage;
-  let note = "";
-  if (innerCoverage > middleCoverage) {
-    [innerSource, middleSource] = [middleSource, innerSource];
-    [innerCoverage, middleCoverage] = [middleCoverage, innerCoverage];
-    note = "The smaller frame was automatically used for the inner circle.";
+  let note = "The frame shapes were rebuilt as centered, perfect circles so the rings stay aligned.";
+  if (innerMetrics.radius > middleMetrics.radius) {
+    [innerMetrics, middleMetrics] = [middleMetrics, innerMetrics];
+    note = "The smaller frame was used for the inner circle, and both frames were perfectly centered.";
   }
 
-  let innerMask: HTMLCanvasElement;
-  let middleMask: HTMLCanvasElement;
-  if (Math.abs(middleCoverage - innerCoverage) < 0.015) {
-    innerMask = copyMask(innerSource, 0.43);
-    middleMask = copyMask(middleSource);
-    note = "The two frames look alike, so a smaller inner circle was estimated. Use a smaller inner frame for exact edges.";
-  } else {
-    innerMask = copyMask(innerSource);
-    middleMask = copyMask(middleSource);
+  let innerRadius = innerMetrics.radius;
+  let middleRadius = middleMetrics.radius;
+  if (Math.abs(middleRadius - innerRadius) < OUTPUT_SIZE * 0.015) {
+    innerRadius = middleRadius * 0.43;
+    note = "The two frames look alike, so a smaller inner circle was estimated. Every boundary was perfectly centered.";
   }
+
+  middleRadius = Math.min(OUTPUT_SIZE / 2 - 8, Math.max(OUTPUT_SIZE * 0.18, middleRadius));
+  innerRadius = Math.min(middleRadius - 24, Math.max(OUTPUT_SIZE * 0.06, innerRadius));
+
+  const outerMask = makeCircleMask(OUTPUT_SIZE / 2 - 1);
+  const outerCutout = makeCircleMask(middleRadius - SEAM_OVERLAP);
+  const middleMask = makeCircleMask(middleRadius + SEAM_OVERLAP);
+  const middleCutout = makeCircleMask(innerRadius - SEAM_OVERLAP);
+  const innerMask = makeCircleMask(innerRadius + SEAM_OVERLAP);
 
   const artwork = makeCanvas();
   const artworkContext = artwork.getContext("2d")!;
   artworkContext.fillStyle = "#000";
   artworkContext.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
-  drawContained(artworkContext, artworkImage, OUTPUT_SIZE, OUTPUT_SIZE);
-
-  const fullMask = makeCanvas();
-  const fullMaskContext = fullMask.getContext("2d")!;
-  fullMaskContext.fillStyle = "#fff";
-  fullMaskContext.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
+  drawNormalizedArtwork(artworkContext, artworkImage);
 
   const layers = {
-    outer: maskArtwork(artwork, fullMask, middleMask),
-    middle: maskArtwork(artwork, middleMask, innerMask),
+    outer: maskArtwork(artwork, outerMask, outerCutout),
+    middle: maskArtwork(artwork, middleMask, middleCutout),
     inner: maskArtwork(artwork, innerMask),
   };
 
@@ -352,6 +408,7 @@ export default function Home() {
             <span>3 minutes</span>
             <span>2048 × 2048 MP4</span>
             <span>Gentle 90-second turns</span>
+            <span>Perfectly centered rings</span>
           </div>
         </div>
 
@@ -375,7 +432,7 @@ export default function Home() {
             <p className="eyebrow">Three files, one video</p>
             <h2 id="upload-heading">Add your layers</h2>
           </div>
-          <p>Frame PNGs use their transparent areas as the cut lines. Everything happens on this device.</p>
+          <p>Frame sizes become perfect centered circles, and the artwork stretches to fill them without gaps.</p>
         </div>
 
         <div className="upload-grid">

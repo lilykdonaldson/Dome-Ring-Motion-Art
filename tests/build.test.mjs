@@ -12,3 +12,12 @@ test("builds a GitHub Pages-ready static site", async () => {
   assert.match(html, /\/Dome-Ring-Motion-Art\/og\.png/);
   assert.doesNotMatch(html, /localhost|codex-preview/i);
 });
+
+test("forces every rotating layer onto centered circular boundaries", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(source, /function makeCircleMask/);
+  assert.match(source, /context\.arc\(OUTPUT_SIZE \/ 2, OUTPUT_SIZE \/ 2/);
+  assert.match(source, /drawNormalizedArtwork/);
+  assert.match(source, /SEAM_OVERLAP/);
+  assert.match(source, /Perfectly centered rings/);
+});
